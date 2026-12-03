@@ -66,7 +66,7 @@ static FILE *gLogF;   // NVENCVT_LOG: stderr; flag file /tmp/nvencvt.log (apps s
 #define LOG(...) do { if (gLog) { FILE *lf_ = gLogF ? gLogF : stderr; fprintf(lf_, "nvencvt: " __VA_ARGS__); fputc('\n', lf_); fflush(lf_); } } while (0)
 
 enum { VT_MAX_B = 3 };
-enum { GPU_NONE = 0, GPU_ADA = 1, GPU_TU117 = 2, GPU_AMPERE = 3 };   // the GPUs the codecs register on
+enum { GPU_NONE = 0, GPU_ADA = 1, GPU_TU117 = 2, GPU_AMPERE = 3, GPU_BLACKWELL = 4 };   // the GPUs the codecs register on
 extern int gNvencvtGpu;                               // which of them (set by NVEncVT_Register)
 
 typedef struct {
@@ -887,7 +887,7 @@ static int gpu_nvenc_kind(void)
     if (rm_open(&rm)) { LOG("no NVIDIA RM device"); return GPU_NONE; }
     const NvU32 cls = rm_class(&rm, RM_CLS_NVENC);
     rm_close(&rm);
-    return cls == 0xc9b7 ? GPU_ADA : cls == 0xb4b7 ? GPU_TU117 : cls == 0xc7b7 ? GPU_AMPERE : GPU_NONE;
+    return cls == 0xc9b7 ? GPU_ADA : cls == 0xb4b7 ? GPU_TU117 : cls == 0xc7b7 ? GPU_AMPERE : cls == 0xcfb7 ? GPU_BLACKWELL : GPU_NONE;
 }
 
 static OSStatus register_one(FourCharCode codec, CFStringRef id, CFStringRef name, int rating)
@@ -944,7 +944,7 @@ static int pci_gpu_kind(void)
         if (dev) CFRelease(dev);
         if (v == 0x10de && found < 1) {
             found = id >= 0x2600 && id <= 0x28ff ? GPU_ADA : id >= 0x1f80 && id <= 0x1fff ? GPU_TU117
-                  : id >= 0x2200 && id <= 0x25ff ? GPU_AMPERE : GPU_NONE;
+                  : id >= 0x2200 && id <= 0x25ff ? GPU_AMPERE : id >= 0x2b00 && id <= 0x2fff ? GPU_BLACKWELL : GPU_NONE;
             if (found > 0) card_name_from(d);
         }
         IOObjectRelease(d);
@@ -1044,7 +1044,7 @@ __attribute__((visibility("default"))) OSStatus NVEncVT_Register(int rating)
     int gpu = getenv("NVENCVT_ANY_GPU") ? GPU_ADA : pci_gpu_kind();
     if (gpu < 0) gpu = gpu_nvenc_kind();   // no PCI match (unusual): ask RM for the class list
     if (gpu <= 0) {
-        LOG("GPU is neither Ada, TU117 nor GA10x (NVENC class c9b7 / b4b7 / c7b7): not registering");
+        LOG("GPU is neither Blackwell, Ada, TU117 nor GA10x (NVENC class cfb7 / c9b7 / b4b7 / c7b7): not registering");
         return kVTCouldNotFindVideoEncoderErr;
     }
     gNvencvtGpu = gpu;
@@ -1085,8 +1085,8 @@ __attribute__((visibility("default"))) OSStatus NVEncVT_Register(int rating)
     OSStatus sh = !encoders || getenv("NVENCVT_NO_HEVC") ? kVTCouldNotFindVideoEncoderErr
                 : register_one(kCMVideoCodecType_HEVC, CFSTR(ENCODER_ID_HEVC), nh, rating);
     CFStringRef n1 = CFStringCreateWithCString(NULL, nameAv1, kCFStringEncodingUTF8);
-    // AV1: Ada only (NVENC 6.6 has none)
-    OSStatus s1 = !encoders || getenv("NVENCVT_NO_AV1") || gpu != GPU_ADA ? kVTCouldNotFindVideoEncoderErr : register_one(CODEC_AV1, CFSTR(ENCODER_ID_AV1), n1, rating);
+    // AV1: Ada and Blackwell (NVENC 6.6 has none)
+    OSStatus s1 = !encoders || getenv("NVENCVT_NO_AV1") || (gpu != GPU_ADA && gpu != GPU_BLACKWELL) ? kVTCouldNotFindVideoEncoderErr : register_one(CODEC_AV1, CFSTR(ENCODER_ID_AV1), n1, rating);
     CFRelease(na); CFRelease(nh); CFRelease(n1);
     LOG("registered %s -> %d, %s -> %d, %s -> %d (rating %d) in %s", ENCODER_ID, (int)st, ENCODER_ID_HEVC, (int)sh, ENCODER_ID_AV1, (int)s1, rating, getprogname());
     const char *ids[3], *names[3], *codecs[3]; int nreg = 0;
