@@ -84,6 +84,8 @@ typedef struct {
     RmMem recon, hist, coloc, mepred[2], sem, rcproc, rcdata;
     NvU32 seq;                      // frames submitted (semaphore payload of the last one)
     NvU32 waited;                   // frames waited for
+    NvU32 halfSeq, topSeq;          // last semaphore payload submitted in the lower/upper half of the push buffer
+    bool inUpperHalf;               // push buffer write cursor passed the 16 KB midpoint
     bool forceIdr;                  // after a failed frame
     NvU64 extInput;                 // != 0: GPU address of an input picture in NVENC's layout (luma, chroma at +lumaSz) to use instead of in[]
     unsigned frame_num, sinceIdr;   // frame_num of the next picture, pictures since the last IDR

@@ -61,17 +61,20 @@ int enc_open(Enc *e, const EncConfig *cfg)
     // input: NVENC's input layout (block_height 2); the engine reads 8-12 KB past the chroma plane, hence the slack.
     // HEVC: planes cover whole 32-row CTBs (the engine pads the source to the CTB grid itself, but reads that far)
     bool hevc = cfg->codec == ENC_HEVC, av1 = cfg->codec == ENC_AV1;
-    // AV1 encoding came with Ada's NVENC (0xc9b7); NVENC 6.6 (Turing, 0xb4b7) and Ampere's have none
-    if (av1 && rm_class(rm, RM_CLS_NVENC) != 0xc9b7) { fprintf(stderr, "enc: this GPU's NVENC (class 0x%x) has no AV1\n", rm_class(rm, RM_CLS_NVENC)); return -1; }
+    const NvU32 nvencCls = rm_class(rm, RM_CLS_NVENC);
+    // AV1 encoding came with Ada's NVENC (0xc9b7) and continues on Blackwell (0xcfb7); Turing / Ampere have none
+    if (av1 && nvencCls != 0xc9b7 && nvencCls != 0xcfb7) { fprintf(stderr, "enc: this GPU's NVENC (class 0x%x) has no AV1\n", nvencCls); return -1; }
     // 10-bit (HEVC Main 10): input and reconstructed samples are 16 bits; the surface configs keep the pitch in samples,
     // the planes and field offsets double (nullmoth's libnvenc_hevc, docs/reports/T6.14.md)
     if ((!hevc && !av1) || e->cfg.bit_depth != 10) e->cfg.bit_depth = 8;
     e->bps = e->cfg.bit_depth > 8 ? 2 : 1;
-    // AV1: whole 64x64 superblocks
-    size_t inRows = av1 ? (((size_t)H + 63) & ~(size_t)63) : hevc ? (((size_t)e->hmb * 16 + 31) & ~(size_t)31) : (size_t)e->hmb * 16;
+    // AV1: whole 64x64 superblocks; HEVC / Blackwell (0xcfb7): whole 32-row blocks
+    const bool bw = nvencCls == 0xcfb7;
+    size_t inRows = av1 ? (((size_t)H + 63) & ~(size_t)63) : (hevc || bw) ? (((size_t)e->hmb * 16 + 31) & ~(size_t)31) : (size_t)e->hmb * 16;
+    size_t inChromaRows = bw && !av1 ? (((inRows / 2) + 31) & ~(size_t)31) : inRows / 2;
     e->pitch = ((size_t)e->wmb * 16 + 63) & ~(size_t)63;
     e->lumaSz = (nvenc_in_plane_size(e->pitch * e->bps, inRows) + 255) & ~(size_t)255;
-    e->chromaSz = nvenc_in_plane_size(e->pitch * e->bps, inRows / 2);
+    e->chromaSz = nvenc_in_plane_size(e->pitch * e->bps, inChromaRows);
     if (cfg->chroma444 && !av1) e->chromaSz = 2 * e->lumaSz;   // 4:4:4: two full-size planes (or one interleaved plane twice as wide)
     // reconstructed pictures: block-linear block_height 2, rows rounded up to 32 (the engine writes that far)
     e->rPitch = ((size_t)e->wmb * 16 + 255) & ~(size_t)255;
@@ -915,12 +918,29 @@ methods:;
     const bool mp = e->cfg.two_pass && !(b && hevc);
     if (mp) two_pass_setups(e, setup, &e->setup1[ds], hevc);
     // the 64 KB push buffer starts over once the channel fetched everything: tried from 32 KB on, waited for past 48 KB (a
-    // frame takes well under 1 KB; AV1 once skipped this and ran off the end after ~200 frames)
-    if (chan_push_used(c) > 0x8000 && !chan_rewind(c) && chan_push_used(c) > 0xc000) {
+    // frame takes well under 1 KB; AV1 once skipped this and ran off the end after ~200 frames). On Blackwell (0xc96f, no
+    // documented GPGet word), wait for the earlier half's semaphore before wrapping so depth > 1 never stalls or overwrites.
+    const size_t used = chan_push_used(c);
+    if (!e->inUpperHalf && used > 0x4000) {
         const double t0 = now_ms();
-        while (!chan_rewind(c) && now_ms() - t0 < 3000) { struct timespec ts = { 0, 50000 }; nanosleep(&ts, NULL); }
-        if (chan_push_used(c) > 0xc000) { fprintf(stderr, "enc: push buffer not fetched\n"); return -1; }
+        volatile NvU32 *sv = e->sem.cpu;
+        while ((int32_t)(*sv - e->topSeq) < 0 && !chan_error(c) && now_ms() - t0 < 3000) { struct timespec ts = { 0, 50000 }; nanosleep(&ts, NULL); }
+        e->inUpperHalf = true;
     }
+    if (used > 0x8000 && !chan_rewind(c)) {
+        if (rm_class(&e->rm, RM_CLS_CHANNEL) == 0xc96f && c->cur == c->segStart) {
+            const double t0 = now_ms();
+            volatile NvU32 *sv = e->sem.cpu;
+            while ((int32_t)(*sv - e->halfSeq) < 0 && !chan_error(c) && now_ms() - t0 < 3000) { struct timespec ts = { 0, 50000 }; nanosleep(&ts, NULL); }
+            if ((int32_t)(*sv - e->halfSeq) >= 0) { chan_done(c); chan_rewind(c); }
+        }
+        if (chan_push_used(c) > 0xc000) {
+            const double t0 = now_ms();
+            while (!chan_rewind(c) && now_ms() - t0 < 3000) { struct timespec ts = { 0, 50000 }; nanosleep(&ts, NULL); }
+            if (chan_push_used(c) > 0xc000) { fprintf(stderr, "enc: push buffer not fetched\n"); return -1; }
+        }
+    }
+    if (chan_push_used(c) == 0) e->inUpperHalf = false;
     if (av1) { submit_av1(e, ds, idr, b, slot, nRefs, poc); goto execute; }
     NvU64 recOut = e->recon.gpu + (NvU64)slot * e->rSlot;
     NvU64 inVa = e->extInput ? e->extInput : in->gpu;
@@ -940,13 +960,14 @@ methods:;
     chan_mthd(c, 0, NVC9B7_SET_PICTURE_INDEX, 1, e->seq);
     struct { NvU32 m; NvU64 a; } bm[] = {
         { NVC9B7_SET_IN_DRV_PIC_SETUP, p1 ? e->setup1[ds].gpu : setup->gpu }, { NVC9B7_SET_IOHISTORY, p1 ? e->hist1.gpu : e->hist.gpu },
-        { hevc ? NVC9B7_SET_OUT_REF_PIC_LUMA : NVC9B7_SET_OUT_COLOC_DATA, hevc ? rec : p1 ? e->coloc1.gpu : b ? e->colocB.gpu : e->coloc.gpu },   // HEVC: no colocated data
+        { NVC9B7_SET_OUT_COLOC_DATA, p1 ? e->coloc1.gpu : b ? e->colocB.gpu : e->coloc.gpu },   // HEVC: no colocated data (skip below; repeating SET_OUT_REF_PIC_LUMA faults on 0xcfb7)
         { NVC9B7_SET_OUT_REF_PIC_LUMA, rec }, { NVC9B7_SET_OUT_REF_PIC_CHROMA, rec + e->rLuma },
         { NVC9B7_SET_OUT_ENC_STATUS, p1 ? e->status1.gpu : status->gpu }, { NVC9B7_SET_OUT_BITSTREAM, p1 ? e->bs1.gpu : bs->gpu },
         { NVC9B7_SET_IN_CUR_PIC, inVa }, { NVC9B7_SET_IN_CUR_PIC_CHROMA_U, inVa + e->lumaSz },
         { NVC9B7_SET_IN_CUR_PIC_CHROMA_V, inVa + e->lumaSz }, { NVC9B7_SET_IO_RC_PROCESS, e->rcproc.gpu },
         { NVC9B7_SET_IN_RCDATA, e->rcdata.gpu } };
-    for (size_t i = 0; i < sizeof bm / sizeof bm[0]; i++) chan_mthd(c, 0, bm[i].m, 1, (NvU32)(bm[i].a >> 8));
+    for (size_t i = 0; i < sizeof bm / sizeof bm[0]; i++)
+        if (!(hevc && bm[i].m == NVC9B7_SET_OUT_COLOC_DATA)) chan_mthd(c, 0, bm[i].m, 1, (NvU32)(bm[i].a >> 8));
     if (!idr) {
         if (!hevc) chan_mthd(c, 0, NVC9B7_SET_IN_COLOC_DATA, 1, (NvU32)(e->coloc.gpu >> 8));
         chan_mthd(c, 0, NVC9B7_SET_IN_MEPRED_DATA, 1, (NvU32)((pass == 2 ? e->mepred1.gpu : meIn->gpu) >> 8));
@@ -994,6 +1015,7 @@ execute:
     else if (disp >= 0) e->av1LastShown = b && disp == e->av1HidDisp - 1 ? e->av1HidDisp : disp;
     for (int i = 0; i < nRefs; i++) { e->pend[ds].refs[i] = e->slotOf[i]; e->pend[ds].refOh[i] = (int)(e->slotPoc[e->slotOf[i]] / 2); }
     chan_submit(c);
+    if (e->inUpperHalf) e->topSeq = payload; else e->halfSeq = payload;
     *ticket = payload;
 
     if (b) return 0;                                          // B pictures are not references: DPB, frame_num and count unchanged
@@ -1100,6 +1122,7 @@ int enc_wait(Enc *e, NvU32 ticket, EncFrame *out)
     }
     out->ms = now_ms() - t0;
     e->waited = ticket;
+    if ((int32_t)(*sv - ticket) >= 0 && e->waited == e->seq) chan_done(c);
 
     nvenc_pic_stat_s *st = e->status[ds].cpu;
     if (getenv("ENC_AV1_LOG") && e->cfg.codec == ENC_AV1) {
