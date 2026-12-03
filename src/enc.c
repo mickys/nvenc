@@ -940,13 +940,14 @@ methods:;
     chan_mthd(c, 0, NVC9B7_SET_PICTURE_INDEX, 1, e->seq);
     struct { NvU32 m; NvU64 a; } bm[] = {
         { NVC9B7_SET_IN_DRV_PIC_SETUP, p1 ? e->setup1[ds].gpu : setup->gpu }, { NVC9B7_SET_IOHISTORY, p1 ? e->hist1.gpu : e->hist.gpu },
-        { hevc ? NVC9B7_SET_OUT_REF_PIC_LUMA : NVC9B7_SET_OUT_COLOC_DATA, hevc ? rec : p1 ? e->coloc1.gpu : b ? e->colocB.gpu : e->coloc.gpu },   // HEVC: no colocated data
+        { NVC9B7_SET_OUT_COLOC_DATA, p1 ? e->coloc1.gpu : b ? e->colocB.gpu : e->coloc.gpu },   // HEVC: no colocated data (skip below; repeating SET_OUT_REF_PIC_LUMA faults on 0xcfb7)
         { NVC9B7_SET_OUT_REF_PIC_LUMA, rec }, { NVC9B7_SET_OUT_REF_PIC_CHROMA, rec + e->rLuma },
         { NVC9B7_SET_OUT_ENC_STATUS, p1 ? e->status1.gpu : status->gpu }, { NVC9B7_SET_OUT_BITSTREAM, p1 ? e->bs1.gpu : bs->gpu },
         { NVC9B7_SET_IN_CUR_PIC, inVa }, { NVC9B7_SET_IN_CUR_PIC_CHROMA_U, inVa + e->lumaSz },
         { NVC9B7_SET_IN_CUR_PIC_CHROMA_V, inVa + e->lumaSz }, { NVC9B7_SET_IO_RC_PROCESS, e->rcproc.gpu },
         { NVC9B7_SET_IN_RCDATA, e->rcdata.gpu } };
-    for (size_t i = 0; i < sizeof bm / sizeof bm[0]; i++) chan_mthd(c, 0, bm[i].m, 1, (NvU32)(bm[i].a >> 8));
+    for (size_t i = 0; i < sizeof bm / sizeof bm[0]; i++)
+        if (!(hevc && bm[i].m == NVC9B7_SET_OUT_COLOC_DATA)) chan_mthd(c, 0, bm[i].m, 1, (NvU32)(bm[i].a >> 8));
     if (!idr) {
         if (!hevc) chan_mthd(c, 0, NVC9B7_SET_IN_COLOC_DATA, 1, (NvU32)(e->coloc.gpu >> 8));
         chan_mthd(c, 0, NVC9B7_SET_IN_MEPRED_DATA, 1, (NvU32)((pass == 2 ? e->mepred1.gpu : meIn->gpu) >> 8));
