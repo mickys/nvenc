@@ -173,7 +173,7 @@ static void scaling_function(const int *xs, const int *ys, int n, uint8_t lut[25
     }
     for (int x = xs[n - 1]; x < 256; x++) lut[x] = (uint8_t)ys[n - 1];
 }
-enum { LUMA_W = 82, LUMA_H = 73, CHROMA_W = 44, CHROMA_H = 38 };
+enum { LUMA_W = AV1_FG_LUMA_W, LUMA_H = AV1_FG_LUMA_H, CHROMA_W = AV1_FG_CHROMA_W, CHROMA_H = AV1_FG_CHROMA_H };
 static void chroma_grain(const Av1FilmGrain *g, uint16_t seed, int n, const int *coeffs, const int *luma, int shift, int ar_shift,
                          int gmin, int gmax, int *grain)
 {
@@ -206,7 +206,7 @@ static void crop(const int *grain, int w, int x0, int size, int16_t *dst)
 {
     for (int y = 0; y < size; y++) for (int x = 0; x < size; x++) dst[y * size + x] = (int16_t)grain[(x0 + y) * w + x0 + x];
 }
-static void film_grain_setup(const Av1FilmGrain *g, int bd, av1_fgs_cfg_t *cfg, AV1FilmGrainMemory *mem)
+static void film_grain_setup(const Av1FilmGrain *g, int bd, av1_fgs_cfg_t *cfg, AV1FilmGrainMemory *mem, Av1GrainScratch *scratch)
 {
     const int fromLuma = g->chroma_scaling_from_luma;
     memset(cfg, 0, sizeof *cfg); memset(mem, 0, sizeof *mem);
@@ -227,8 +227,8 @@ static void film_grain_setup(const Av1FilmGrain *g, int bd, av1_fgs_cfg_t *cfg, 
     }
     const int gmin = -(128 << (bd - 8)), gmax = (128 << (bd - 8)) - 1;
     const int shift = 12 - bd + g->grain_scale_shift, ar_shift = g->ar_coeff_shift_minus_6 + 6, lag = g->ar_coeff_lag;
-    static int luma[LUMA_W * LUMA_H], cb[CHROMA_W * CHROMA_H], cr[CHROMA_W * CHROMA_H];
-    memset(luma, 0, sizeof luma);
+    int *luma = scratch->luma, *cb = scratch->cb, *cr = scratch->cr;
+    memset(luma, 0, sizeof scratch->luma);
     if (g->num_y_points > 0) {
         uint16_t r = (uint16_t)g->grain_seed;
         for (int i = 0; i < LUMA_W * LUMA_H; i++) luma[i] = round2i(Gaussian_Sequence[fg_random(&r, 11)], shift);
@@ -310,7 +310,7 @@ static int decode_frame(Av1Dec *d)
         memset(&ti[k], 0, sizeof ti[k]);
         ti[k].width_in_sb = (unsigned char)((f->mi_col_starts[c + 1] - f->mi_col_starts[c] + (1 << sbShift) - 1) >> sbShift);
         ti[k].height_in_sb = (unsigned char)((f->mi_row_starts[r + 1] - f->mi_row_starts[r] + (1 << sbShift) - 1) >> sbShift);
-        const unsigned s0 = (unsigned)d->tile[t].start, e0 = (unsigned)d->tile[t].end;
+        const unsigned s0 = (unsigned)d->tile[t].offset, e0 = (unsigned)(d->tile[t].offset + d->tile[t].size);
         memcpy(&ti[k].tile_start_b0, &s0, 4); memcpy(&ti[k].tile_end_b0, &e0, 4);
     }
 
@@ -339,7 +339,7 @@ static int decode_frame(Av1Dec *d)
             if (!used) disp = i;
         }
         if (disp < 0) { fprintf(stderr, "av1dec: no free surface for the film grain output\n"); return -1; }
-        film_grain_setup(&f->fg, s->bit_depth, &ps->fgs_cfg, d->fg.cpu); ps->enable_fgs = 1;
+        film_grain_setup(&f->fg, s->bit_depth, &ps->fgs_cfg, d->fg.cpu, &d->grain); ps->enable_fgs = 1;
     }
     ps->frame_type = (unsigned)f->frame_type; ps->disable_cdf_update = (unsigned)f->disable_cdf_update;
     ps->show_frame = 1;   // always 1 (mesa-nova)
@@ -623,14 +623,16 @@ int av1dec_tu(Av1Dec *d, const uint8_t *buf, size_t n)
             }
         } else if (o.type == AV1_OBU_TILE_GROUP && d->have_hdr) { tg = pl; tgn = o.payload_len; }
         if (tg) {
-            static Av1Tile tl[AV1_MAX_TILES]; int start; bool last;
-            const int nt = av1_parse_tile_group(&d->f, tg, tgn, tl, AV1_MAX_TILES, &start, &last);
+            // Parse directly into this session's free slots. Concurrent decodes must not
+            // overwrite another session's offsets during the bitstream copy below.
+            if (d->ntiles < 0 || d->ntiles >= AV1_MAX_TILES) return -1;
+            Av1Tile *tl = d->tile + d->ntiles; int start; bool last;
+            const int nt = av1_parse_tile_group(&d->f, tg, tgn, tl, AV1_MAX_TILES - d->ntiles, &start, &last);
             if (nt < 0) { fprintf(stderr, "av1dec: tile group error\n"); return -1; }
             for (int t = 0; t < nt; t++) {   // each tile's data, back to back in the bitstream buffer
-                if (d->bsN + tl[t].size + 64 > d->bs.size || d->ntiles >= AV1_MAX_TILES) return -1;
+                if (d->bsN > d->bs.size || d->bs.size - d->bsN < 64 || tl[t].size > d->bs.size - d->bsN - 64) return -1;
                 memcpy((uint8_t *)d->bs.cpu + d->bsN, tg + tl[t].offset, tl[t].size);
-                d->tile[d->ntiles].start = d->bsN; d->tile[d->ntiles].end = d->bsN + tl[t].size;
-                d->tile[d->ntiles].row = tl[t].row; d->tile[d->ntiles].col = tl[t].col; d->ntiles++;
+                tl[t].offset = d->bsN; d->ntiles++;
                 d->bsN += tl[t].size;
             }
             if (last) {

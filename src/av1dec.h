@@ -10,6 +10,11 @@
 
 enum { AV1_SURFACES = 16 };       // 8 reference slots, the frame, its film-grain output, grain twins, frames held
 
+enum { AV1_FG_LUMA_W = 82, AV1_FG_LUMA_H = 73, AV1_FG_CHROMA_W = 44, AV1_FG_CHROMA_H = 38 };
+typedef struct {
+    int luma[AV1_FG_LUMA_W * AV1_FG_LUMA_H], cb[AV1_FG_CHROMA_W * AV1_FG_CHROMA_H], cr[AV1_FG_CHROMA_W * AV1_FG_CHROMA_H];
+} Av1GrainScratch;
+
 typedef struct {
     Rm *rm; Chan chan;
     unsigned maxW, maxH;            // allocation size (pixels, multiple of 128)
@@ -32,7 +37,8 @@ typedef struct {
     bool verbose;
     // the frame being collected / just decoded
     Av1Frame f; bool have_hdr;
-    size_t bsN; int ntiles; struct { size_t start, end; int row, col; } tile[AV1_MAX_TILES];
+    size_t bsN; int ntiles; Av1Tile tile[AV1_MAX_TILES];
+    Av1GrainScratch grain; // film grain and tile scratch belong to this decoder
     int cur_surf, cur_w, cur_h;
     int dec_surf;                   // the surface the last coded frame went to (hidden ones too; -1 after show_existing_frame)
     bool skipped; unsigned nskipped;   // the last temporal unit had a frame left out for references never decoded; how many so far
