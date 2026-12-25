@@ -144,7 +144,11 @@ static int open_av1(DState *s, unsigned w, unsigned h, int depth)
     pthread_mutex_unlock(&gParkLock);
     if (pd) { s->vrm = prm; s->av1 = pd; DLOG("startSession: took over the previous session's stream"); return 0; }
     Rm *rm = calloc(1, sizeof *rm); Av1Dec *d = calloc(1, sizeof *d);
-    if (!rm || !d || rm_open(rm) || rm_va_init(rm) || av1dec_open(d, rm, w, h, depth)) { free(d); if (rm) { rm_close(rm); free(rm); } return -1; }
+    if (!rm || !d || rm_open(rm) || rm_va_init(rm) || av1dec_open(d, rm, w, h, depth)) {
+        // Release any mappings, channel and CDF tables before closing the RM client.
+        free_av1(rm, d);
+        return -1;
+    }
     s->vrm = rm; s->av1 = d;
     return 0;
 }
@@ -161,7 +165,10 @@ static int open_vp9(DState *s, unsigned w, unsigned h, int depth)
     Vp9Dec *d = calloc(1, sizeof *d);
     if (!rm || !d || (!prm && (rm_open(rm) || rm_va_init(rm))) ||
         vp9dec_open(d, rm, pd && pd->maxW > w ? pd->maxW : w, pd && pd->maxH > h ? pd->maxH : h, depth)) {
-        free(d); if (pd) { vp9dec_close(pd); free(pd); } if (rm) { rm_close(rm); free(rm); }
+        // Both decoders share the same RM client while growing a parked session.
+        // Release any partial allocation in the new one before closing that client.
+        free_vp9(NULL, d);
+        free_vp9(rm, pd);
         return -1;
     }
     if (pd) { vp9dec_migrate(d, pd); vp9dec_close(pd); free(pd); DLOG("startSession: took over the previous session's stream (grown)"); }
